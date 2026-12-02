@@ -28,6 +28,12 @@ public class ClientModule {
         return setting;
     }
 
+    /** Adds a setting at a given position of the list (used to show "Mode" above "Activate Key"). */
+    public <S extends Setting<?>> S addAt(int index, S setting) {
+        settings.add(Math.max(0, Math.min(index, settings.size())), setting);
+        return setting;
+    }
+
     public String name() { return name; }
     public String description() { return description; }
     public Category category() { return category; }

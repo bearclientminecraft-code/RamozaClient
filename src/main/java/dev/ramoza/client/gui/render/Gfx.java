@@ -18,7 +18,9 @@ public final class Gfx {
     private int alphaTop = 0;
 
     /** Corner inset tables per quantised radius (1/4 px steps). Avoids a sqrt per row per shape per frame. */
-    private static final float[][] CORNER = new float[64][];
+    private static final float[][] CORNER = new float[1024][];
+    /** Largest corner radius in GUI pixels. */
+    private static final float MAX_RADIUS_GUI = 15f;
 
     private static final class Fit {
         int w;
@@ -91,16 +93,42 @@ public final class Gfx {
         fillRounded(x, y, w, h, radius, color, color, roundTop, roundBottom);
     }
 
+    // ------------------------------------------------------------------------------------------------
+    // Rounded shapes are rasterised on the PHYSICAL pixel grid. At GUI scale 2 or 3 one GUI pixel is 2x2 or
+    // 3x3 screen pixels, so a corner built from GUI-pixel steps shows as a staircase of big squares (a "100%"
+    // pill or circle looked like a stack of blocks). Every shape below converts its bounds and radius to physical
+    // pixels, switches the matrix to 1/guiScale, and draws one anti-aliased span per physical row.
+    // ------------------------------------------------------------------------------------------------
+
+    private float scale() { return Math.max(1f, r.guiScale()); }
+
+    private boolean enterPx(float s) {
+        if (s <= 1.001f) return false;
+        r.pushTransform(0f, 0f, 1f / s, 1f / s);
+        return true;
+    }
+
     private void fillRounded(float x, float y, float w, float h, float radius, int top, int bottom,
                              boolean roundTop, boolean roundBottom) {
-        int ix = Math.round(x), iy = Math.round(y);
-        int iw = Math.round(x + w) - ix, ih = Math.round(y + h) - iy;
+        float s = scale();
+        int ix = Math.round(x * s), iy = Math.round(y * s);
+        int iw = Math.round((x + w) * s) - ix, ih = Math.round((y + h) * s) - iy;
         if (iw <= 0 || ih <= 0) return;
         top = c(top);
         bottom = c(bottom);
         if (ColorUtil.alpha(top) == 0 && ColorUtil.alpha(bottom) == 0) return;
+        boolean px = enterPx(s);
+        try {
+            fillRoundedPx(ix, iy, iw, ih, clampRad(radius * s, iw, ih, s), top, bottom, roundTop, roundBottom);
+        } finally {
+            if (px) r.popTransform();
+        }
+    }
+
+    /** All arguments in physical pixels; the matrix is already 1/guiScale. */
+    private void fillRoundedPx(int ix, int iy, int iw, int ih, float rad, int top, int bottom,
+                               boolean roundTop, boolean roundBottom) {
         boolean flat = top == bottom;
-        float rad = clampRad(radius, iw, ih);
         if (rad < 0.5f || (!roundTop && !roundBottom)) {
             fillV(ix, iy, iw, ih, top, bottom, flat);
             return;
@@ -108,7 +136,7 @@ public final class Gfx {
         float[] tb = corner(rad);
         int rows = tb.length;
         boolean oldAa = antiAlias;
-        if (rad <= 2.5f) antiAlias = false; // 2px corners: AA edge pixels cost 3x the quads and are barely visible
+        if (rad <= 2.5f) antiAlias = false; // tiny corners: AA edge pixels cost 3x the quads and are barely visible
         int topEnd = roundTop ? Math.min(rows, ih) : 0;
         int botStart = roundBottom ? Math.max(topEnd, ih - rows) : ih;
         for (int j = 0; j < topEnd; j++) roundRow(ix, iy, iw, ih, j, tb[j], top, bottom, flat);
@@ -127,47 +155,52 @@ public final class Gfx {
     }
 
     /**
-     * Rounded rectangle with a horizontal gradient. Drawn as full-height vertical strips for the
-     * interior (one quad per strip) plus solid end-colour corner caps, instead of one quad per row per
-     * segment as before (a 10-theme grid cost ~2000 quads per frame).
+     * Rounded rectangle with a horizontal gradient: full-height vertical strips for the interior plus solid
+     * end-colour corner caps.
      */
     public void roundRectH(float x, float y, float w, float h, float radius, int left, int right) {
-        int ix = Math.round(x), iy = Math.round(y);
-        int iw = Math.round(x + w) - ix, ih = Math.round(y + h) - iy;
+        float s = scale();
+        int ix = Math.round(x * s), iy = Math.round(y * s);
+        int iw = Math.round((x + w) * s) - ix, ih = Math.round((y + h) * s) - iy;
         if (iw <= 0 || ih <= 0) return;
         left = c(left);
         right = c(right);
         if (ColorUtil.alpha(left) == 0 && ColorUtil.alpha(right) == 0) return;
-        float rad = clampRad(radius, iw, ih);
-        int rc = rad < 0.5f ? 0 : (int) Math.ceil(rad);
-        if (iw <= 2 * rc + 1) {
-            int mid = ColorUtil.mix(left, right, 0.5f);
-            fillRounded(ix, iy, iw, ih, rad, mid, mid, true, true);
-            return;
-        }
-        if (rc > 0) {
-            float[] tb = corner(rad);
-            int rows = Math.min(tb.length, ih);
-            int lc = ColorUtil.mix(left, right, rc * 0.5f / iw);
-            int rcCol = ColorUtil.mix(left, right, 1f - rc * 0.5f / iw);
-            int botStart = Math.max(rows, ih - tb.length);
-            for (int j = 0; j < rows; j++) capRow(ix, iy, iw, rc, j, tb[j], lc, rcCol);
-            for (int j = botStart; j < ih; j++) capRow(ix, iy, iw, rc, j, tb[ih - 1 - j], lc, rcCol);
-            if (botStart > rows) {
-                r.fillRect(ix, iy + rows, rc, botStart - rows, lc);
-                r.fillRect(ix + iw - rc, iy + rows, rc, botStart - rows, rcCol);
+        boolean px = enterPx(s);
+        try {
+            float rad = clampRad(radius * s, iw, ih, s);
+            int rc = rad < 0.5f ? 0 : (int) Math.ceil(rad);
+            if (iw <= 2 * rc + 1) {
+                int mid = ColorUtil.mix(left, right, 0.5f);
+                fillRoundedPx(ix, iy, iw, ih, rad, mid, mid, true, true);
+                return;
             }
-        }
-        int innerW = iw - 2 * rc;
-        int segs = MathUtil.clamp(innerW / 3, 1, 12);
-        int prev = ix + rc;
-        for (int s = 1; s <= segs; s++) {
-            int next = s == segs ? ix + iw - rc : ix + rc + Math.round(innerW * (float) s / segs);
-            if (next > prev) {
-                float t = ((prev + next) * 0.5f - ix) / iw;
-                r.fillRect(prev, iy, next - prev, ih, ColorUtil.mix(left, right, t));
+            if (rc > 0) {
+                float[] tb = corner(rad);
+                int rows = Math.min(tb.length, ih);
+                int lc = ColorUtil.mix(left, right, rc * 0.5f / iw);
+                int rcCol = ColorUtil.mix(left, right, 1f - rc * 0.5f / iw);
+                int botStart = Math.max(rows, ih - tb.length);
+                for (int j = 0; j < rows; j++) capRow(ix, iy, iw, rc, j, tb[j], lc, rcCol);
+                for (int j = botStart; j < ih; j++) capRow(ix, iy, iw, rc, j, tb[ih - 1 - j], lc, rcCol);
+                if (botStart > rows) {
+                    r.fillRect(ix, iy + rows, rc, botStart - rows, lc);
+                    r.fillRect(ix + iw - rc, iy + rows, rc, botStart - rows, rcCol);
+                }
             }
-            prev = next;
+            int innerW = iw - 2 * rc;
+            int segs = MathUtil.clamp((int) (innerW / s / 3f), 1, 12);
+            int prev = ix + rc;
+            for (int k = 1; k <= segs; k++) {
+                int next = k == segs ? ix + iw - rc : ix + rc + Math.round(innerW * (float) k / segs);
+                if (next > prev) {
+                    float t = ((prev + next) * 0.5f - ix) / iw;
+                    r.fillRect(prev, iy, next - prev, ih, ColorUtil.mix(left, right, t));
+                }
+                prev = next;
+            }
+        } finally {
+            if (px) r.popTransform();
         }
     }
 
@@ -176,27 +209,33 @@ public final class Gfx {
         span(iy + j, ix + iw - rc, ix + iw - ins, rightCol, false, true);
     }
 
-    /** Anti-aliased rounded outline, {@code t} pixels thick, drawn inside the given bounds. */
+    /** Anti-aliased rounded outline, {@code t} GUI pixels thick, drawn inside the given bounds. */
     public void roundBorder(float x, float y, float w, float h, float radius, int t, int color) {
-        int ix = Math.round(x), iy = Math.round(y);
-        int iw = Math.round(x + w) - ix, ih = Math.round(y + h) - iy;
+        float s = scale();
+        int ix = Math.round(x * s), iy = Math.round(y * s);
+        int iw = Math.round((x + w) * s) - ix, ih = Math.round((y + h) * s) - iy;
         if (iw <= 0 || ih <= 0 || t <= 0) return;
         color = c(color);
         if (ColorUtil.alpha(color) == 0) return;
-        t = Math.min(t, Math.min(iw, ih) / 2);
-        if (t <= 0) return;
-        float rad = MathUtil.clamp(radius, 0f, Math.min(iw, ih) / 2f);
-        float radIn = Math.max(0f, rad - t);
-        int innerW = iw - 2 * t;
-        int innerH = ih - 2 * t;
-        int rows = Math.max((int) Math.ceil(rad), t);
-        int botStart = Math.max(rows, ih - rows);
-        for (int j = 0; j < rows && j < ih; j++) borderRow(ix, iy, iw, ih, j, rad, radIn, t, innerW, innerH, color);
-        for (int j = botStart; j < ih; j++) borderRow(ix, iy, iw, ih, j, rad, radIn, t, innerW, innerH, color);
-        if (botStart > rows) {
-            int midH = botStart - rows;
-            r.fillRect(ix, iy + rows, t, midH, color);
-            r.fillRect(ix + iw - t, iy + rows, t, midH, color);
+        int tp = Math.min(Math.max(1, Math.round(t * s)), Math.min(iw, ih) / 2);
+        if (tp <= 0) return;
+        boolean px = enterPx(s);
+        try {
+            float rad = clampRad(radius * s, iw, ih, s);
+            float radIn = Math.max(0f, rad - tp);
+            int innerW = iw - 2 * tp;
+            int innerH = ih - 2 * tp;
+            int rows = Math.max((int) Math.ceil(rad), tp);
+            int botStart = Math.max(rows, ih - rows);
+            for (int j = 0; j < rows && j < ih; j++) borderRow(ix, iy, iw, ih, j, rad, radIn, tp, innerW, innerH, color);
+            for (int j = botStart; j < ih; j++) borderRow(ix, iy, iw, ih, j, rad, radIn, tp, innerW, innerH, color);
+            if (botStart > rows) {
+                int midH = botStart - rows;
+                r.fillRect(ix, iy + rows, tp, midH, color);
+                r.fillRect(ix + iw - tp, iy + rows, tp, midH, color);
+            }
+        } finally {
+            if (px) r.popTransform();
         }
     }
 
@@ -353,11 +392,14 @@ public final class Gfx {
         span(iy + j, ix + ins, ix + iw - ins, col, true, true);
     }
 
-    private static float clampRad(float radius, int iw, int ih) {
-        return MathUtil.clamp(Math.min(radius, 15f), 0f, Math.min(iw, ih) / 2f);
+    private static float clampRad(float radiusPx, int iw, int ih, float s) {
+        return MathUtil.clamp(Math.min(radiusPx, MAX_RADIUS_GUI * s), 0f, Math.min(iw, ih) / 2f);
     }
 
-    /** Horizontal edge inset per row of one rounded corner, for rows 0..ceil(rad)-1 (cached). */
+    /**
+     * Horizontal edge inset per row of one rounded corner, for rows 0..ceil(rad)-1 (cached per 1/4 px of radius).
+     * Each row is the average of 4 vertical samples, so the arc has smooth sub-pixel coverage.
+     */
     private static float[] corner(float rad) {
         int q = Math.min(CORNER.length - 1, Math.max(1, Math.round(rad * 4f)));
         float[] t = CORNER[q];
@@ -365,8 +407,17 @@ public final class Gfx {
             float rr = q / 4f;
             t = new float[(int) Math.ceil(rr)];
             for (int j = 0; j < t.length; j++) {
-                float dy = rr - (j + 0.5f);
-                t[j] = rr - (float) Math.sqrt(Math.max(0f, rr * rr - dy * dy));
+                float sum = 0f;
+                for (int k = 0; k < 4; k++) {
+                    float yy = j + (k + 0.5f) / 4f;
+                    if (yy >= rr) {
+                        sum += rr;
+                    } else {
+                        float dy = rr - yy;
+                        sum += (float) Math.sqrt(Math.max(0f, rr * rr - dy * dy));
+                    }
+                }
+                t[j] = rr - sum / 4f;
             }
             CORNER[q] = t;
         }
@@ -396,16 +447,6 @@ public final class Gfx {
         float iR = ix + iw - t - insI;
         span(iy + j, oL, iL, color, true, true);
         span(iy + j, iR, oR, color, true, true);
-    }
-
-    /** Horizontal inset of a rounded rect's edge at vertical position yc (0..h). */
-    private static float inset(float rad, float yc, float h) {
-        float dy;
-        if (yc < rad) dy = rad - yc;
-        else if (yc > h - rad) dy = yc - (h - rad);
-        else return 0f;
-        float d = rad * rad - dy * dy;
-        return rad - (float) Math.sqrt(Math.max(0f, d));
     }
 
     /** One-pixel-high horizontal span with fractional (anti-aliased) end pixels. */

@@ -6,9 +6,12 @@ import dev.ramoza.client.setting.BoolSetting;
 import dev.ramoza.client.setting.ModeSetting;
 import dev.ramoza.client.setting.NumberSetting;
 import dev.ramoza.client.util.AnchorAim;
+import dev.ramoza.client.util.BlockSnap;
 import dev.ramoza.client.util.PlayerActions;
 import dev.ramoza.client.util.TotemUtil;
+import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
+import net.minecraft.block.RespawnAnchorBlock;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.item.Items;
@@ -21,285 +24,365 @@ import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.World;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+
 /**
- * Two anchors per press: place -> charge -> explode, twice.
+ * Two anchors on the SAME spot, one after another:
+ * <pre>
+ *   place #1 -(First Delay)-> charge -(Second Delay)-> explode
+ *   -(Switch Delay)->
+ *   place #2 -(First Delay)-> charge -(Second Delay)-> explode -> restore slot (and view)
+ * </pre>
+ * <b>Mode</b>
+ * <ul>
+ *   <li><b>Snap</b>: the module turns your visible camera to the block it needs (support face for a placement, the
+ *       anchor for charge / explode), waits one tick so the server has received the new look, then clicks. You do not
+ *       have to keep aiming. The view returns to where it was at the end (Restore View).</li>
+ *   <li><b>Legit</b>: every click goes where you really look (live ray); if you look away the macro stops.</li>
+ *   <li><b>Silent</b>: clicks the stored blocks whatever you look at. Servers that compare the click with your look
+ *       direction (Grim's placement checks) cancel such clicks: the anchor is placed, but the charge / explode click is
+ *       dropped. Kept for servers without that.</li>
+ * </ul>
+ * <b>Second anchor.</b> An anchor explosion (power 5) destroys most blocks, including the stone / dirt the first anchor
+ * stood on; only blocks with a very high blast resistance (obsidian, respawn anchors, ...) survive. If the original support is gone the
+ * module uses any other solid neighbour of the spot that survived; if none is left it stops after one explosion and says
+ * so with Debug on. Put the first anchor on / next to a blast-proof block to get both explosions.
  * <p>
- * Why a stone floor used to give only one explosion: the first explosion destroys weak blocks (stone) around the
- * anchor, so the second anchor had nothing to be placed on. Respawn anchors themselves survive explosions (same
- * blast resistance as obsidian). So the default Second Spot = <b>Beside</b> places the second anchor right after the
- * first, BEFORE anything is charged or exploded, on a free block next to it that has a solid, non-anchor neighbour as
- * support; then both are charged and exploded. It does not matter what the blocks are made of. Nothing is placed in
- * the air and nothing inside your own hitbox; if no such spot exists only one anchor is used.
- * <p>
- * Second Spot = Same / Lower keeps the old behaviour: the second anchor goes into the spot of the first one (or one
- * below) after the first exploded, using any solid neighbour as support. Those two depend on the support surviving.
- * <p>
- * Mode: Silent clicks the chosen blocks even if you look away. Legit clicks only where you really look (live ray at
- * every step) and stops when you look away. In Legit the second anchor goes on the block you look at after the first
- * explosion (within 3 blocks of the first one), whatever Second Spot says, because two different anchors cannot both
- * be under one crosshair.
+ * Every step checks the world first (anchor present before charging / exploding, spot free before placing) and waits
+ * up to 1.5 s for the server's block updates instead of clicking blindly. With Debug on, the reason for not starting or
+ * for stopping is shown in the action bar.
  */
 public final class DoubleAnchor extends MacroModule {
-    private static final int WAIT_TICKS = 20;
-    private static final double LEGIT_RANGE_SQ = 9.0; // 3 blocks
+    private static final String SNAP = "Snap", LEGIT = "Legit", SILENT = "Silent";
+    private static final long SERVER_WAIT_MS = 1500L;
+    private static final int MAX_AIM_FAILS = 3;
 
-    private final ModeSetting mode = add(AnchorAim.modeSetting());
+    private final ModeSetting mode = add(new ModeSetting("Mode",
+            "Snap: the camera turns to each block and the module clicks. Legit: clicks where you really look, stops if "
+                    + "you look away. Silent: clicks stored blocks whatever you look at (cancelled by Grim-style placement checks)",
+            SNAP, SNAP, LEGIT, SILENT));
     private final NumberSetting anchorSlot = add(new NumberSetting("Anchor Slot",
             "Hotbar slot (1-9) with respawn anchors (two are used)", 1, 1, 9, 1));
     private final NumberSetting glowstoneSlot = add(new NumberSetting("GlowStone Slot",
             "Hotbar slot (1-9) with glowstone (two are used)", 2, 1, 9, 1));
     private final NumberSetting totemSlot = add(new NumberSetting("Totem Slot",
             "Hotbar slot (1-9) with a totem. It is held while an anchor is exploded", 9, 1, 9, 1));
-
-    private final ModeSetting secondSpot = add(new ModeSetting("Second Spot",
-            "Beside: second anchor is placed next to the first before the explosion, works on any block. "
-                    + "Same / Lower: after the first explosion, in its spot / one block below (needs the support to survive)",
-            "Beside", "Beside", "Same", "Lower"));
-
+    private final NumberSetting firstDelay = add(new NumberSetting("First Delay",
+            "ms between placing an anchor and charging it", 50, 0, 500, 5));
+    private final NumberSetting secondDelay = add(new NumberSetting("Second Delay",
+            "ms between charging an anchor and exploding it", 50, 0, 500, 5));
+    private final NumberSetting switchDelay = add(new NumberSetting("Switch Delay",
+            "ms between the first explosion and placing the second anchor", 100, 0, 500, 5));
+    private final BoolSetting mouseGrid = add(new BoolSetting("Mouse Step",
+            "Snap: round the turn to whole multiples of your mouse-sensitivity step, like a real mouse", true));
+    private final BoolSetting restoreView = add(new BoolSetting("Restore View",
+            "Snap: turn the camera back to where it was when the macro ends", true));
     private final BoolSetting debug = add(new BoolSetting("Debug",
-            "Shows above the hotbar why a press did nothing (missing item in a slot, no block targeted, ...) "
-                    + "and which step the game rejected", false));
+            "Shows in the action bar why the macro did not start or why it stopped", false));
 
-    private final Runnable[] beside = {this::place, this::placeSecond, this::charge, this::chargeSecond,
-            this::explode, this::explodeSecond, this::restore};
-    private final Runnable[] first = {this::place, this::charge, this::explode};
-    private final Runnable[] second = {this::place, this::charge, this::explode, this::restore};
+    private enum Kind { PLACE, CHARGE, EXPLODE }
 
-    private static final int IDLE = 0, FIRST = 1, WAIT = 2, SECOND = 3;
-    private int phase = IDLE;
-    private int waited;
-    private boolean besideRun;
-    private BlockHitResult base;
+    /** One click of the sequence: wait {@code delayMs} after the previous click, then do it. */
+    private record Step(Kind kind, long delayMs) {}
+
+    private final List<Step> steps = new ArrayList<>();
+    private int index;
+    private long lastStepAt;
+    private long waitStarted;
+    private int aimFails;
+
+    private BlockHitResult support;   // click that places an anchor on the spot
     private BlockPos anchorPos;
-    private BlockHitResult secondBase;
-    private BlockPos secondPos;
-    private int previousSlot;
+    private int previousSlot = -1;
+    private float savedYaw, savedPitch;
+    private boolean rotated;
 
     public DoubleAnchor() {
-        super("Double Anchor", "Key: two anchors, each charged and exploded", Category.COMBAT);
+        super("Double Anchor", "Key: two anchors on the same spot, each placed, charged and exploded", Category.COMBAT);
     }
 
     @Override
     protected void onEnable() {
         super.onEnable();
-        phase = IDLE;
+        reset();
     }
 
     @Override
     protected void onDisable() {
-        runner.abort();
-        restore();
-        phase = IDLE;
+        finish();
     }
 
-    private boolean legit() { return AnchorAim.isLegit(mode); }
+    private boolean snap() { return SNAP.equals(mode.get()); }
+    private boolean legit() { return LEGIT.equals(mode.get()); }
+    private boolean silent() { return SILENT.equals(mode.get()); }
+    private boolean running() { return index < steps.size(); }
+
+    private void dbg(String msg) {
+        MinecraftClient mc = MinecraftClient.getInstance();
+        if (debug.get() && mc.player != null) mc.player.sendMessage(Text.literal("Double Anchor: " + msg), true);
+    }
+
+    // ------------------------------------------------------------------------------------------ tick
 
     @Override
     protected void tick(MinecraftClient mc) {
-        ClientPlayerEntity player = mc.player;
-        switch (phase) {
-            case IDLE -> start(mc, player);
-            case FIRST -> {
-                if (!runner.running()) {
-                    if (besideRun) {
-                        phase = IDLE;
-                    } else {
-                        phase = WAIT;
-                        waited = 0;
-                    }
-                }
-            }
-            case WAIT -> {
-                waited++;
-                if (legit()) {
-                    BlockHitResult live = AnchorAim.looking(mc);
-                    if (live != null && !mc.world.getBlockState(live.getBlockPos()).isOf(Blocks.RESPAWN_ANCHOR)) {
-                        BlockPos spot = live.getBlockPos().offset(live.getSide());
-                        if (free(mc, player, spot) && spot.getSquaredDistance(anchorPos) <= LEGIT_RANGE_SQ) {
-                            anchorPos = spot;
-                            base = live;
-                            phase = SECOND;
-                            runner.start(second);
-                            return;
-                        }
-                    }
-                } else {
-                    BlockPos spot = "Lower".equals(secondSpot.get()) ? anchorPos.down() : anchorPos;
-                    BlockHitResult click = supportFor(mc, player, spot);
-                    if (click != null) {
-                        anchorPos = spot;
-                        base = click;
-                        phase = SECOND;
-                        runner.start(second);
-                        return;
-                    }
-                }
-                if (waited > WAIT_TICKS) finish();
-            }
-            case SECOND -> {
-                if (!runner.running()) phase = IDLE;
-            }
-            default -> phase = IDLE;
+        if (!running()) {
+            if (!steps.isEmpty()) finish();
+            start(mc, mc.player);
+            return;
         }
+        if (mc.currentScreen != null) {
+            abort("a screen was opened");
+            return;
+        }
+        long now = System.currentTimeMillis();
+        Step step = steps.get(index);
+        if (now - lastStepAt < step.delayMs()) return;
+        if (!attempt(mc, mc.player, step, now)) return;
+        if (!running()) finish(); // last click sent: restore slot and view in the same tick
     }
 
     private void start(MinecraftClient mc, ClientPlayerEntity player) {
         if (!pressed() || mc.currentScreen != null) return;
+        if (mc.world.getRegistryKey() == World.NETHER) { dbg("anchors do not explode in the Nether"); return; }
         BlockHitResult hit = PlayerActions.targetedBlock(mc);
-        if (hit == null) { why("no block under the crosshair (reach is limited)"); return; }
-        if (mc.world.getRegistryKey() == World.NETHER) { why("anchors do not explode in the Nether"); return; }
-        if (mc.world.getBlockState(hit.getBlockPos()).isOf(Blocks.RESPAWN_ANCHOR)) {
-            why("you look at an anchor: aim at the floor or a wall block (use Anchor Macro for an existing anchor)");
-            return;
-        }
+        if (hit == null) { dbg("look at a block first"); return; }
         if (!player.getInventory().getStack(TotemUtil.hotbarIndex(anchorSlot)).isOf(Items.RESPAWN_ANCHOR)) {
-            why("hotbar slot " + anchorSlot.get().intValue() + " (Anchor Slot) has no respawn anchor");
+            dbg("no respawn anchor in hotbar slot " + (TotemUtil.hotbarIndex(anchorSlot) + 1));
             return;
         }
         if (!player.getInventory().getStack(TotemUtil.hotbarIndex(glowstoneSlot)).isOf(Items.GLOWSTONE)) {
-            why("hotbar slot " + glowstoneSlot.get().intValue() + " (GlowStone Slot) has no glowstone");
+            dbg("no glowstone in hotbar slot " + (TotemUtil.hotbarIndex(glowstoneSlot) + 1));
             return;
         }
         if (!TotemUtil.isTotem(player.getInventory().getStack(TotemUtil.hotbarIndex(totemSlot)))) {
-            why("hotbar slot " + totemSlot.get().intValue() + " (Totem Slot) has no totem");
+            dbg("no totem in hotbar slot " + (TotemUtil.hotbarIndex(totemSlot) + 1));
             return;
         }
-        anchorPos = hit.getBlockPos().offset(hit.getSide());
-        if (!mc.world.getBlockState(anchorPos).isReplaceable()) { why("the spot for the first anchor is occupied"); return; }
-        if (player.getInventory().getStack(TotemUtil.hotbarIndex(anchorSlot)).getCount() < 2) {
-            why("only one anchor in the slot: the second one cannot be placed");
+
+        boolean aimedAnchor = mc.world.getBlockState(hit.getBlockPos()).isOf(Blocks.RESPAWN_ANCHOR);
+        if (aimedAnchor) {
+            anchorPos = hit.getBlockPos();
+            BlockPos below = anchorPos.down();
+            BlockState belowState = mc.world.getBlockState(below);
+            if (belowState.isReplaceable() || belowState.isOf(Blocks.RESPAWN_ANCHOR)) {
+                dbg("the block under that anchor is not solid, a second anchor would have no support");
+                anchorPos = null;
+                return;
+            }
+            support = new BlockHitResult(Vec3d.ofCenter(below).add(0, 0.5, 0), Direction.UP, below, false);
+        } else {
+            anchorPos = hit.getBlockPos().offset(hit.getSide());
+            if (!free(mc, player, anchorPos)) {
+                dbg("the spot in front of that face is not free");
+                anchorPos = null;
+                return;
+            }
+            support = hit;
         }
-        if (player.getInventory().getStack(TotemUtil.hotbarIndex(glowstoneSlot)).getCount() < 2) {
-            why("only one glowstone in the slot: the second anchor cannot be charged");
-        }
-        base = hit;
-        secondBase = null;
-        secondPos = null;
+
+        long first = (long) firstDelay.get().doubleValue();
+        long second = (long) secondDelay.get().doubleValue();
+        steps.clear();
+        if (!aimedAnchor) steps.add(new Step(Kind.PLACE, 0));
+        steps.add(new Step(Kind.CHARGE, aimedAnchor ? 0 : first));
+        steps.add(new Step(Kind.EXPLODE, second));
+        steps.add(new Step(Kind.PLACE, (long) switchDelay.get().doubleValue()));
+        steps.add(new Step(Kind.CHARGE, first));
+        steps.add(new Step(Kind.EXPLODE, second));
+        index = 0;
+        lastStepAt = System.currentTimeMillis();
+        waitStarted = 0L;
+        aimFails = 0;
+        rotated = false;
+        savedYaw = player.getYaw();
+        savedPitch = player.getPitch();
         previousSlot = PlayerActions.selectedSlot(player);
-        besideRun = !legit() && "Beside".equals(secondSpot.get());
-        phase = FIRST;
-        runner.start(besideRun ? beside : first);
+        tick(mc); // run the first step this tick
     }
 
-    private void why(String reason) {
-        MinecraftClient mc = MinecraftClient.getInstance();
-        if (debug.get() && mc.player != null) mc.player.sendMessage(Text.literal("Double Anchor: " + reason), true);
+    // ------------------------------------------------------------------------------------------ one step
+
+    /** True when a click was sent this tick. False: waiting (delay, server state, aiming) or aborted. */
+    private boolean attempt(MinecraftClient mc, ClientPlayerEntity player, Step step, long now) {
+        BlockState state = mc.world.getBlockState(anchorPos);
+        boolean isAnchor = state.isOf(Blocks.RESPAWN_ANCHOR);
+        BlockHitResult click;
+        int slot;
+        switch (step.kind()) {
+            case PLACE -> {
+                if (isAnchor) return waiting(now, "the previous anchor is still there (no block update from the server)");
+                if (!free(mc, player, anchorPos)) { abort("the spot is not free"); return false; }
+                click = placeClick(mc, player);
+                slot = TotemUtil.hotbarIndex(anchorSlot);
+            }
+            case CHARGE -> {
+                if (!isAnchor) return waiting(now, "the anchor is not there (placement not confirmed by the server)");
+                if (state.get(RespawnAnchorBlock.CHARGES) >= 1) { // already charged: nothing to do
+                    index++;
+                    lastStepAt = now;
+                    waitStarted = 0L;
+                    return false;
+                }
+                click = anchorClick(mc, player);
+                slot = TotemUtil.hotbarIndex(glowstoneSlot);
+            }
+            default -> {
+                if (!isAnchor || state.get(RespawnAnchorBlock.CHARGES) < 1) {
+                    return waiting(now, "the anchor is not charged (charge not confirmed by the server)");
+                }
+                click = anchorClick(mc, player);
+                slot = TotemUtil.hotbarIndex(totemSlot);
+            }
+        }
+        if (click == null) return false; // aiming (Snap) or already aborted
+        PlayerActions.selectSlot(player, slot);
+        if (!PlayerActions.useOnBlock(mc, Hand.MAIN_HAND, click)) {
+            abort("the game refused the " + step.kind().name().toLowerCase() + " click");
+            return false;
+        }
+        index++;
+        lastStepAt = now;
+        waitStarted = 0L;
+        return true;
     }
 
-    /** Right click on a block; reports a rejected click when Debug is on. */
-    private boolean click(MinecraftClient mc, String step, BlockHitResult hit) {
-        boolean ok = PlayerActions.useOnBlock(mc, Hand.MAIN_HAND, hit);
-        if (!ok) why(step + " was not accepted by the game");
-        return ok;
+    /** Waits for the server's block updates, at most {@link #SERVER_WAIT_MS}. Always returns false. */
+    private boolean waiting(long now, String why) {
+        if (waitStarted == 0L) waitStarted = now;
+        if (now - waitStarted > SERVER_WAIT_MS) abort(why);
+        return false;
     }
 
-    /** A spot where a block can be placed: replaceable and not inside your own hitbox. */
+    // ------------------------------------------------------------------------------------------ click selection
+
+    /** The click that places an anchor on the spot, or null (not ready yet / aborted). */
+    private BlockHitResult placeClick(MinecraftClient mc, ClientPlayerEntity player) {
+        boolean supportOk = solid(mc, support.getBlockPos());
+        if (silent()) {
+            if (supportOk) return support;
+            List<BlockHitResult> alt = supports(mc, player, anchorPos, false);
+            if (alt.isEmpty()) { abort("no solid block is left next to the spot (the explosion destroyed the support)"); return null; }
+            support = alt.get(0);
+            return support;
+        }
+        if (legit()) {
+            BlockHitResult live = AnchorAim.looking(mc);
+            if (live != null && solid(mc, live.getBlockPos()) && live.getBlockPos().offset(live.getSide()).equals(anchorPos)) {
+                support = live;
+                return live;
+            }
+            abort("look at a block next to the spot (the first support may be gone)");
+            return null;
+        }
+        // Snap: candidates in order of preference; the first one the ray already hits is clicked, otherwise turn to one.
+        List<BlockHitResult> cands = new ArrayList<>();
+        if (supportOk) cands.add(support);
+        for (BlockHitResult c : supports(mc, player, anchorPos, true)) {
+            if (!supportOk || !c.getBlockPos().equals(support.getBlockPos())) cands.add(c);
+        }
+        if (cands.isEmpty()) { abort("no solid block is left next to the spot (the explosion destroyed the support)"); return null; }
+        for (BlockHitResult c : cands) {
+            if (BlockSnap.alreadyOn(mc, c.getBlockPos(), c.getSide())) {
+                aimFails = 0;
+                BlockHitResult live = AnchorAim.looking(mc, c.getBlockPos(), c.getSide());
+                if (live != null) {
+                    support = live;
+                    return live;
+                }
+            }
+        }
+        for (BlockHitResult c : cands) {
+            if (BlockSnap.snapTo(mc, player, c.getBlockPos(), c.getSide(), mouseGrid.get())) {
+                rotated = true;
+                return null; // the new look is sent with this tick's movement packet; click on the next tick
+            }
+        }
+        if (++aimFails > MAX_AIM_FAILS) abort("cannot aim at any support block (out of reach or something is in the way)");
+        return null;
+    }
+
+    /** The click on the anchor (charge / explode), or null (not ready yet / aborted). */
+    private BlockHitResult anchorClick(MinecraftClient mc, ClientPlayerEntity player) {
+        if (silent()) return PlayerActions.topOf(anchorPos);
+        if (legit()) {
+            BlockHitResult live = AnchorAim.looking(mc, anchorPos);
+            if (live == null) abort("look at the anchor");
+            return live;
+        }
+        if (BlockSnap.alreadyOn(mc, anchorPos, null)) {
+            aimFails = 0;
+            return AnchorAim.looking(mc, anchorPos);
+        }
+        if (BlockSnap.snapTo(mc, player, anchorPos, null, mouseGrid.get())) {
+            rotated = true;
+            return null;
+        }
+        if (++aimFails > MAX_AIM_FAILS) abort("cannot aim at the anchor (out of reach or something is in the way)");
+        return null;
+    }
+
+    // ------------------------------------------------------------------------------------------ helpers
+
     private static boolean free(MinecraftClient mc, ClientPlayerEntity player, BlockPos spot) {
         return mc.world.getBlockState(spot).isReplaceable() && !player.getBoundingBox().intersects(new Box(spot));
     }
 
+    private static boolean solid(MinecraftClient mc, BlockPos pos) {
+        BlockState st = mc.world.getBlockState(pos);
+        return !st.isReplaceable() && !st.isOf(Blocks.RESPAWN_ANCHOR);
+    }
+
     /**
-     * A click that places a block at {@code spot}: the spot must be free and have a solid neighbour to click on.
-     * Respawn anchors are never used as the support (clicking a charged one would explode it instead of placing).
-     * Prefers clicking the block below, then the sides, then above. Null if impossible.
+     * Clicks that place a block at {@code spot} from a solid, non-anchor neighbour, nearest face first.
+     * With {@code onlyVisible} faces that point away from your eyes are left out.
      */
-    private static BlockHitResult supportFor(MinecraftClient mc, ClientPlayerEntity player, BlockPos spot) {
-        if (!free(mc, player, spot)) return null;
-        Direction[] order = {Direction.DOWN, Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST, Direction.UP};
-        for (Direction d : order) {
-            BlockPos neighbour = spot.offset(d);
-            if (mc.world.getBlockState(neighbour).isReplaceable()) continue;
-            if (mc.world.getBlockState(neighbour).isOf(Blocks.RESPAWN_ANCHOR)) continue;
-            Direction face = d.getOpposite(); // the face of the neighbour that looks at the spot
-            Vec3d at = Vec3d.ofCenter(neighbour).add(Vec3d.of(face.getVector()).multiply(0.5));
-            return new BlockHitResult(at, face, neighbour, false);
+    private static List<BlockHitResult> supports(MinecraftClient mc, ClientPlayerEntity player, BlockPos spot,
+                                                 boolean onlyVisible) {
+        List<BlockHitResult> out = new ArrayList<>();
+        if (!free(mc, player, spot)) return out;
+        Vec3d eye = player.getEyePos();
+        for (Direction d : Direction.values()) {
+            BlockPos n = spot.offset(d);
+            if (!solid(mc, n)) continue;
+            Direction face = d.getOpposite();
+            Vec3d normal = Vec3d.of(face.getVector());
+            Vec3d at = Vec3d.ofCenter(n).add(normal.multiply(0.5));
+            if (onlyVisible && eye.subtract(at).dotProduct(normal) <= 0.0) continue;
+            out.add(new BlockHitResult(at, face, n, false));
         }
-        return null;
+        out.sort(Comparator.comparingDouble(h -> h.getPos().squaredDistanceTo(eye)));
+        return out;
     }
 
+    private void abort(String why) {
+        dbg("stopped: " + why);
+        finish();
+    }
+
+    /** Puts the slot (and, in Snap, the view) back and clears the sequence. Safe to call at any time. */
     private void finish() {
-        cancel();
-    }
-
-    private void cancel() {
-        runner.abort();
-        restore();
-        phase = IDLE;
-    }
-
-    private BlockHitResult placeClick(MinecraftClient mc) {
-        return legit() ? AnchorAim.looking(mc, base.getBlockPos(), base.getSide()) : base;
-    }
-
-    private BlockHitResult anchorClick(MinecraftClient mc) {
-        return legit() ? AnchorAim.looking(mc, anchorPos) : PlayerActions.topOf(anchorPos);
-    }
-
-    private void place() {
         MinecraftClient mc = MinecraftClient.getInstance();
-        if (mc.player == null || base == null) return;
-        BlockHitResult click = placeClick(mc);
-        if (click == null) { cancel(); return; }
-        PlayerActions.selectSlot(mc.player, TotemUtil.hotbarIndex(anchorSlot));
-        click(mc, "placing the first anchor", click);
-    }
-
-    /** Beside mode: the second anchor, placed while the first one is still uncharged. */
-    private void placeSecond() {
-        MinecraftClient mc = MinecraftClient.getInstance();
-        if (mc.player == null || anchorPos == null) return;
-        Direction[] sides = {Direction.EAST, Direction.WEST, Direction.SOUTH, Direction.NORTH, Direction.UP};
-        for (Direction d : sides) {
-            BlockPos spot = anchorPos.offset(d);
-            BlockHitResult click = supportFor(mc, mc.player, spot);
-            if (click == null) continue;
-            secondPos = spot;
-            secondBase = click;
-            PlayerActions.selectSlot(mc.player, TotemUtil.hotbarIndex(anchorSlot));
-            click(mc, "placing the second anchor", click);
-            return;
+        if (mc.player != null) {
+            if (previousSlot >= 0) PlayerActions.selectSlot(mc.player, previousSlot);
+            if (rotated && snap() && restoreView.get()) {
+                mc.player.setYaw(savedYaw);
+                mc.player.setPitch(savedPitch);
+            }
         }
-        why("no free spot with a support next to the first anchor: only one anchor is used");
-        secondPos = null; // no spot with a support: only the first anchor is used
+        reset();
     }
 
-    private void charge() {
-        MinecraftClient mc = MinecraftClient.getInstance();
-        if (mc.player == null || anchorPos == null) return;
-        BlockHitResult click = anchorClick(mc);
-        if (click == null) { cancel(); return; }
-        PlayerActions.selectSlot(mc.player, TotemUtil.hotbarIndex(glowstoneSlot));
-        click(mc, "charging the first anchor", click);
-    }
-
-    private void chargeSecond() {
-        MinecraftClient mc = MinecraftClient.getInstance();
-        if (mc.player == null || secondPos == null) return;
-        PlayerActions.selectSlot(mc.player, TotemUtil.hotbarIndex(glowstoneSlot));
-        click(mc, "charging the second anchor", PlayerActions.topOf(secondPos));
-    }
-
-    private void explode() {
-        MinecraftClient mc = MinecraftClient.getInstance();
-        if (mc.player == null || anchorPos == null) return;
-        BlockHitResult click = anchorClick(mc);
-        if (click == null) { cancel(); return; }
-        PlayerActions.selectSlot(mc.player, TotemUtil.hotbarIndex(totemSlot));
-        click(mc, "exploding the first anchor", click);
-    }
-
-    private void explodeSecond() {
-        MinecraftClient mc = MinecraftClient.getInstance();
-        if (mc.player == null || secondPos == null) return;
-        PlayerActions.selectSlot(mc.player, TotemUtil.hotbarIndex(totemSlot));
-        click(mc, "exploding the second anchor", PlayerActions.topOf(secondPos));
-    }
-
-    private void restore() {
-        MinecraftClient mc = MinecraftClient.getInstance();
-        if (mc.player != null && base != null) PlayerActions.selectSlot(mc.player, previousSlot);
-        base = null;
-        secondBase = null;
-        secondPos = null;
+    private void reset() {
+        steps.clear();
+        index = 0;
+        support = null;
+        anchorPos = null;
+        previousSlot = -1;
+        waitStarted = 0L;
+        aimFails = 0;
+        rotated = false;
     }
 }

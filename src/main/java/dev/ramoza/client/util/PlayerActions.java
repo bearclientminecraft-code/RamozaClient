@@ -20,8 +20,17 @@ public final class PlayerActions {
         return player.getInventory().getSelectedSlot();
     }
 
-    /** Selects a hotbar slot (0-8). The slot packet is sent by the interaction manager on the next use / tick. */
+    /**
+     * Selects a hotbar slot (0-8) locally. The slot packet is NOT sent here: vanilla's
+     * {@code ClientPlayerInteractionManager} sends it itself, once, right before the next attack / item use /
+     * block use (and from its own tick otherwise). Sending an extra packet by hand made every switch go out twice
+     * in a row (ours, then the manager's, because its "last sent slot" was stale), which vanilla never does.
+     * UNVERIFIED against the decompiled 1.21.11 source: confirm that attackEntity / interactItem / interactBlock call
+     * the private syncSelectedSlot() first.
+     */
     public static void selectSlot(ClientPlayerEntity player, int slot) {
+        if (slot < 0 || slot > 8) throw new IllegalArgumentException("Hotbar slot must be 0..8");
+        if (player.getInventory().getSelectedSlot() == slot) return;
         player.getInventory().setSelectedSlot(slot);
     }
 
